@@ -1,0 +1,29 @@
+# 가상환경
+.venv/
+venv/
+env/
+ENV/
+
+# 환경변수 및 비밀키
+.env
+.env.*
+!.env.example
+
+# Python 바이트코드 및 캐시
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+dist/
+build/
+
+# 테스트 및 도구 캐시
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# OS / 에디터 설정
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
