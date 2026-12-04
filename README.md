@@ -158,4 +158,17 @@
 * pip install langgraph langchain langchain-openai python-dotenv
 ## 종속성 설정 : pip freeze > requirements.txt
 ## github 연동
-### 연동 전 공유 금지 파일 및 폴더 지정 : .gitignore
+* 연동 전 공유 금지 파일 및 폴더 지정 : .gitignore
+* github에 repository 생성 : 생성 후 원격 주소 확인
+* 로컬 Git 초기화 및 첫 커밋
+```
+git init
+git branch -M main
+git add .
+git commit -m "chore: initial commit"
+```
+* 원격 저장소 연결 및 푸시
+```
+git remote add origin https://github.com/<사용자명>/<저장소명>.git
+git push -u origin main
+```
