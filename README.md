@@ -172,3 +172,9 @@ git commit -m "chore: initial commit"
 git remote add origin https://github.com/<사용자명>/<저장소명>.git
 git push -u origin main
 ```
+
+# 프로젝트 구성
+* state.py — 그래프 상태(State) 스키마
+* nodes.py — 핵심 노드 뼈대
+* graph.py — 그래프 조립 및 조건부 분기 연결
+* main.py — 샘플 데이터 기반 실행 예시
