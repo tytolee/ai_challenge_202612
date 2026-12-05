@@ -1,15 +1,14 @@
 import os
 import uuid
 from dotenv import load_dotenv
-from langchain_core.messages import AIMessage, HumanMessage
+from langchain_core.messages import HumanMessage
 
 from lunch_agent.graph import build_lunch_graph
 from lunch_agent.history_store import HistoryStore
+from lunch_agent.nodes import DEFAULT_EXCLUDE_DAYS
 from lunch_agent.state import LunchAgentState, MenuItem
 
 load_dotenv(override=True)
-
-EXCLUDE_DAYS = 5  # 최근 5일 이내 확정된 메뉴 중복 추천 방지
 
 SAMPLE_MENUS: list[MenuItem] = [
     {"name": "된장찌개", "category": "한식", "price": 8000, "tags": ["안매움", "국물"], "preference_score": 0.70},
@@ -27,6 +26,28 @@ def _prompt_user(message: str) -> str:
         return "종료"
 
 
+def _run_from_validation(app, store: HistoryStore, state: LunchAgentState, config: dict) -> LunchAgentState:
+    """입력 검증을 수행한 뒤, 파싱된 exclude_days 기준으로 최근 메뉴를 불러와 추천을 이어갑니다."""
+    # 1단계: validate_input까지 진행 (예산 누락 시 invalid_end로 종료)
+    validated = app.invoke(state, config=config)
+    if not validated.get("is_valid_input"):
+        return validated
+
+    # 2단계: 자연어에서 추출된 exclude_days 기준으로 최근 주문 메뉴 조회 및 반영
+    days = validated.get("exclude_days") or DEFAULT_EXCLUDE_DAYS
+    dynamic_recent_menus = store.get_recent_menus(within_days=days)
+
+    prepared_state: LunchAgentState = {
+        **validated,
+        "exclude_days": days,
+        "recent_menus": dynamic_recent_menus,
+    }
+
+    # 체크포인트 상태를 갱신한 뒤 filter_candidates부터 실행
+    app.update_state(config, prepared_state)
+    return app.invoke(None, config=config, as_node="validate_input")
+
+
 def main() -> None:
     if not os.getenv("OPENAI_API_KEY"):
         print("[주의] OPENAI_API_KEY가 설정되지 않았습니다.")
@@ -38,13 +59,9 @@ def main() -> None:
     config = {"configurable": {"thread_id": session_id}}
 
     print(f"=== 점심 메뉴 결정 에이전트 (세션: {session_id}) ===")
-    print(f"최근 {EXCLUDE_DAYS}일 이내 확정된 메뉴는 자동으로 제외됩니다. (종료: 'q')\n")
+    print(f"기본 중복 제외 기준은 {DEFAULT_EXCLUDE_DAYS}일이며, '최근 3일 내 먹은 메뉴는 제외해 줘'처럼 일수를 지정할 수 있습니다. (종료: 'q')\n")
 
     while True:
-        recent_menus = store.get_recent_menus(within_days=EXCLUDE_DAYS)
-        if recent_menus:
-            print(f"[제외 중인 최근 {EXCLUDE_DAYS}일 메뉴] {', '.join(recent_menus)}")
-
         user_query = _prompt_user("점심 조건 입력 > ")
         if user_query.lower() in {"종료", "quit", "q", "exit"}:
             print("에이전트를 종료합니다.")
@@ -60,15 +77,14 @@ def main() -> None:
             "categories": [],
             "budget": None,
             "excluded_tags": [],
-            "exclude_days": EXCLUDE_DAYS,
-            "recent_menus": recent_menus,
+            "exclude_days": DEFAULT_EXCLUDE_DAYS,
+            "recent_menus": [],
             "menu_catalog": SAMPLE_MENUS,
             "user_feedback": "",
         }
 
-        result = app.invoke(current_state, config=config)
+        result = _run_from_validation(app, store, current_state, config)
 
-        # 입력 보완 루프
         while not result.get("is_valid_input"):
             msg = result.get("validation_message") or "조건을 보완해 주세요."
             store.append_message(session_id, "assistant", msg)
@@ -89,14 +105,17 @@ def main() -> None:
                 "budget": None,
                 "excluded_tags": [],
             }
-            result = app.invoke(current_state, config=config)
+            result = _run_from_validation(app, store, current_state, config)
 
-        # 추천 결과 확인 및 승인/수정 루프
         while True:
+            days = result.get("exclude_days") or DEFAULT_EXCLUDE_DAYS
+            excluded_list = result.get("recent_menus") or []
+            print(f"\n[적용된 중복 제외 기준: 최근 {days}일 | 제외 메뉴: {', '.join(excluded_list) if excluded_list else '없음'}]")
+
             response_text = result.get("response_text") or ""
             store.append_message(session_id, "assistant", response_text)
 
-            print("\n=== 추천 결과 ===")
+            print("=== 추천 결과 ===")
             print(response_text)
             print()
 
@@ -129,7 +148,7 @@ def main() -> None:
                         category=chosen["category"],
                         price=chosen["price"],
                     )
-                    print(f"\n[저장 완료] '{chosen['name']}'이(가) 기록되어 향후 {EXCLUDE_DAYS}일간 제외됩니다.\n")
+                    print(f"\n[저장 완료] '{chosen['name']}' 메뉴가 이력에 기록되었습니다.\n")
                 break
 
             revised_input = f"{result.get('user_input', '')}. 수정 요청: {feedback}".strip()
@@ -142,7 +161,7 @@ def main() -> None:
                 "excluded_tags": [],
                 "user_feedback": "",
             }
-            result = app.invoke(revised_state, config=config)
+            result = _run_from_validation(app, store, revised_state, config)
             if not result.get("is_valid_input"):
                 msg = result.get("validation_message") or ""
                 store.append_message(session_id, "assistant", msg)

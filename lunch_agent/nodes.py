@@ -8,6 +8,9 @@ from pydantic import BaseModel, Field
 from .state import LunchAgentState, MenuItem
 
 
+DEFAULT_EXCLUDE_DAYS = 5
+
+
 class ParsedLunchConditions(BaseModel):
     """사용자 자연어 입력에서 추출할 점심 조건 스키마"""
 
@@ -27,6 +30,13 @@ class ParsedLunchConditions(BaseModel):
         default_factory=list,
         description="피하고 싶은 특성/태그 목록 (예: 매운 음식 -> '매움')",
     )
+    exclude_days: int | None = Field(
+        default=None,
+        description=(
+            "최근 며칠 이내 먹은 메뉴를 제외할지 나타내는 양의 정수 "
+            "(예: '최근 3일 내 먹은 메뉴 제외' -> 3, '일주일 내 메뉴 제외' -> 7; 언급 없으면 None)"
+        ),
+    )
     missing_info_message: str = Field(
         default="",
         description="예산이나 핵심 조건이 부족할 때 사용자에게 되물을 안내 문구",
@@ -44,16 +54,17 @@ def _get_llm(temperature: float = 0.2) -> ChatOpenAI | None:
 def validate_input(state: LunchAgentState) -> LunchAgentState:
     """사용자 입력을 LLM으로 파싱하고 점심 추천 조건의 충분성을 검증합니다."""
     user_input = (state.get("user_input") or "").strip()
+    current_exclude_days = state.get("exclude_days") or DEFAULT_EXCLUDE_DAYS
 
     if not user_input:
         return {
+            "exclude_days": current_exclude_days,
             "is_valid_input": False,
             "validation_message": "점심 메뉴 조건(카테고리, 예산, 피하고 싶은 음식 등)을 입력해 주세요.",
         }
 
     llm = _get_llm(temperature=0.0)
 
-    # LLM이 연결된 경우 자연어에서 조건 추출
     if llm is not None:
         structured_llm = llm.with_structured_output(ParsedLunchConditions)
         prompt = ChatPromptTemplate.from_messages(
@@ -61,7 +72,9 @@ def validate_input(state: LunchAgentState) -> LunchAgentState:
                 (
                     "system",
                     "당신은 팀 점심 메뉴 추천 에이전트의 입력 분석기입니다. "
-                    "사용자 문장에서 원하는 카테고리, 예산(숫자 원 단위), 제외할 태그('매움' 등)를 추출하세요. "
+                    "사용자 문장에서 원하는 카테고리, 예산(숫자 원 단위), 제외할 태그('매움' 등), "
+                    "최근 며칠 이내 메뉴를 제외할지(exclude_days, 예: '최근 3일' -> 3, '일주일' -> 7)를 추출하세요. "
+                    "제외 일수 언급이 없으면 exclude_days는 null로 두세요. "
                     "점심 식사와 무관한 입력이면 is_lunch_related=False로 두고 안내 메시지를 작성하세요. "
                     "예산이 명시되지 않았다면 missing_info_message에 예산을 물어보세요.",
                 ),
@@ -74,21 +87,29 @@ def validate_input(state: LunchAgentState) -> LunchAgentState:
 
         if not parsed.is_lunch_related:
             return {
+                "exclude_days": current_exclude_days,
                 "is_valid_input": False,
                 "validation_message": parsed.missing_info_message
                 or "점심 메뉴 추천과 관련된 조건(카테고리, 예산, 기피 메뉴 등)을 입력해 주세요.",
             }
 
-        # 기존 state에 명시된 값이 있으면 우선하고, 없으면 LLM 추출값 사용
         categories = state.get("categories") or parsed.categories
         budget = state.get("budget") if state.get("budget") is not None else parsed.budget
         excluded_tags = state.get("excluded_tags") or parsed.excluded_tags
+
+        # 자연어에서 exclude_days가 추출된 경우 우선 반영, 없으면 기존/기본값 유지
+        resolved_exclude_days = (
+            parsed.exclude_days
+            if parsed.exclude_days is not None and parsed.exclude_days > 0
+            else current_exclude_days
+        )
 
         if budget is None:
             return {
                 "categories": categories,
                 "budget": None,
                 "excluded_tags": excluded_tags,
+                "exclude_days": resolved_exclude_days,
                 "is_valid_input": False,
                 "validation_message": parsed.missing_info_message
                 or "예산 한도(예: 8,000원)를 알려주시면 조건에 맞는 메뉴를 골라드릴게요.",
@@ -98,26 +119,28 @@ def validate_input(state: LunchAgentState) -> LunchAgentState:
             "categories": categories,
             "budget": budget,
             "excluded_tags": excluded_tags,
+            "exclude_days": resolved_exclude_days,
             "is_valid_input": True,
             "validation_message": "",
         }
 
-    # API 키가 없는 초기 테스트 환경용 폴백
     budget = state.get("budget")
     if budget is None:
         return {
+            "exclude_days": current_exclude_days,
             "is_valid_input": False,
             "validation_message": "예산 한도(예: 8,000원)를 함께 알려주시면 더 정확히 추천할 수 있어요.",
         }
 
     return {
+        "exclude_days": current_exclude_days,
         "is_valid_input": True,
         "validation_message": "",
     }
 
 
 def filter_candidates(state: LunchAgentState) -> LunchAgentState:
-    """예산, 기피 태그, 최근 주문 이력을 기준으로 후보 메뉴를 1차 필터링합니다."""
+    """예산, 기피 태그, 최근 N일 주문 이력을 기준으로 후보 메뉴를 1차 필터링합니다."""
     catalog: list[MenuItem] = state.get("menu_catalog") or []
     categories = set(state.get("categories") or [])
     budget = state.get("budget")
@@ -144,12 +167,16 @@ def filter_candidates(state: LunchAgentState) -> LunchAgentState:
 def rank_menus(state: LunchAgentState) -> LunchAgentState:
     """필터링된 후보군에서 선호도를 반영해 최적 메뉴를 고르고 추천 사유를 생성합니다."""
     candidates: list[MenuItem] = state.get("candidate_menus") or []
+    exclude_days = state.get("exclude_days") or DEFAULT_EXCLUDE_DAYS
 
     if not candidates:
         return {
             "recommended_menu": None,
             "alternative_menus": [],
-            "recommendation_reason": "조건에 맞는 메뉴가 없습니다. 예산이나 제외 조건을 완화해 다시 시도해 주세요.",
+            "recommendation_reason": (
+                f"최근 {exclude_days}일 제외 및 예산·선호 조건에 맞는 메뉴가 없습니다. "
+                "제외 일수나 예산/카테고리 조건을 완화해 다시 시도해 주세요."
+            ),
         }
 
     sorted_candidates = sorted(
@@ -162,10 +189,10 @@ def rank_menus(state: LunchAgentState) -> LunchAgentState:
     alternatives = sorted_candidates[1:3]
 
     default_reason = (
-        f"예산 {state.get('budget'):,}원 이하 조건을 충족하고 최근 주문 내역과 겹치지 않으며, "
+        f"예산 {state.get('budget'):,}원 이하 조건을 충족하고 최근 {exclude_days}일 주문 내역과 겹치지 않으며, "
         f"선호도 점수({recommended.get('preference_score', 0.0):.0%})가 가장 높습니다."
         if isinstance(state.get("budget"), int)
-        else f"최근 주문 내역과 겹치지 않으며 선호도 점수({recommended.get('preference_score', 0.0):.0%})가 가장 높습니다."
+        else f"최근 {exclude_days}일 주문 내역과 겹치지 않으며 선호도 점수({recommended.get('preference_score', 0.0):.0%})가 가장 높습니다."
     )
 
     llm = _get_llm(temperature=0.4)
@@ -175,7 +202,7 @@ def rank_menus(state: LunchAgentState) -> LunchAgentState:
                 (
                     "system",
                     "당신은 점심 메뉴 추천의 근거를 간결하고 설득력 있게 작성하는 도우미입니다. "
-                    "제공된 예산, 제외 조건, 최근 주문 이력, 선호도 점수를 바탕으로 "
+                    "제공된 예산, 제외 조건, 제외 기준 일수(exclude_days), 최근 주문 메뉴, 선호도 점수를 바탕으로 "
                     "왜 이 메뉴가 가장 적합한지 1~2문장으로 요약하세요. 없는 수치는 지어내지 마세요.",
                 ),
                 (
@@ -183,7 +210,8 @@ def rank_menus(state: LunchAgentState) -> LunchAgentState:
                     "추천 메뉴: {recommended}\n"
                     "예산: {budget}\n"
                     "제외 태그: {excluded_tags}\n"
-                    "최근 주문 메뉴: {recent_menus}",
+                    "중복 제외 기준 일수: 최근 {exclude_days}일\n"
+                    "제외된 최근 주문 메뉴: {recent_menus}",
                 ),
             ]
         )
@@ -193,6 +221,7 @@ def rank_menus(state: LunchAgentState) -> LunchAgentState:
                 "recommended": recommended,
                 "budget": state.get("budget"),
                 "excluded_tags": state.get("excluded_tags") or [],
+                "exclude_days": exclude_days,
                 "recent_menus": state.get("recent_menus") or [],
             }
         )
